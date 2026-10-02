@@ -1,0 +1,9 @@
+livekit==1.1.14
+livekit-agents==1.6.9
+livekit-api==1.2.0
+python-dotenv==1.2.2
+livekit-plugins-openai==1.6.9
+livekit-plugins-deepgram==1.6.9
+livekit-plugins-cartesia==1.6.9
+livekit-plugins-silero==1.6.9
+livekit-plugins-tavus==1.6.9
