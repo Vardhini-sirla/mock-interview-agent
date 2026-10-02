@@ -173,9 +173,9 @@ async def entrypoint(ctx: JobContext) -> None:
         llm=openai.LLM(model="gpt-5-mini"),
         tts=cartesia.TTS(model="sonic-3", voice="f786b574-daa5-4673-aa0c-cbe3e8534c02", speed=0.9),
         vad=silero.VAD.load(),
-        # Story 5: gentle interruption handling.
-        # Mode is left absent so AgentSession auto-selects "adaptive" on LiveKit
-        # Cloud / dev (confirmed active in Story 4 logs); falls back to VAD otherwise.
+        # Story 5: gentle interruption handling. Mode is explicitly set to "vad" to
+        # force local, deterministic interruption detection and bypass the adaptive
+        # detector's cloud round-trip, which timed out under high latency in testing.
         turn_handling=TurnHandlingOptions(
             interruption=InterruptionOptions(
                 mode="vad",                      # force deterministic VAD; bypass adaptive cloud round-trip
