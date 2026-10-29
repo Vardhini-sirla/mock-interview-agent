@@ -9,8 +9,12 @@ the session level, so it persists across the handoff either way.
 """
 
 import asyncio
+import json
 import logging
 import os
+import pathlib
+import time
+from datetime import datetime, timezone
 
 from dotenv import load_dotenv
 
@@ -35,7 +39,45 @@ load_dotenv()
 # for real interviews.
 FALLBACK_SECONDS = 180
 
+# T-04: one JSONL file per session lands here for offline overlap analysis.
+SESSION_LOG_DIR = pathlib.Path("logs")
+SESSION_LOG_DIR.mkdir(parents=True, exist_ok=True)
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(name)s | %(message)s",
+)
 logger = logging.getLogger("interview")
+
+
+class SessionRecorder:
+    """Appends one JSON object per line to logs/session-{session_id}.jsonl.
+
+    Every line carries ts_wall (unix seconds) and ts_mono (monotonic, for
+    interval math that never jumps on NTP sync). Flushes after every write.
+    """
+
+    def __init__(self, session_id: str) -> None:
+        self.session_id = session_id
+        self.path = SESSION_LOG_DIR / f"session-{session_id}.jsonl"
+        self._file = self.path.open("a", encoding="utf-8")
+
+    def log(self, event: str, **fields) -> None:
+        if self._file.closed:
+            return
+        record = {
+            "ts_wall": time.time(),
+            "ts_mono": time.monotonic(),
+            "event": event,
+            **fields,
+        }
+        # default=str so odd metric payloads never crash an event handler
+        self._file.write(json.dumps(record, default=str) + "\n")
+        self._file.flush()
+
+    def close(self) -> None:
+        if not self._file.closed:
+            self._file.close()
 
 
 class SelfIntroductionAgent(Agent):
@@ -155,6 +197,19 @@ server = AgentServer()
 async def entrypoint(ctx: JobContext) -> None:
     await ctx.connect()
 
+    session_id = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S").replace(":", "-")
+    recorder = SessionRecorder(session_id)
+    recorder.log("session_started", room=ctx.room.name, agent="SelfIntroductionAgent")
+
+    # session.start() returns as soon as the session is running, so a finally
+    # at the end of entrypoint would close the log almost immediately. The
+    # shutdown callback fires when the job actually ends (including on error).
+    async def _on_shutdown(reason: str) -> None:
+        recorder.log("session_ended", reason=reason)
+        recorder.close()
+
+    ctx.add_shutdown_callback(_on_shutdown)
+
     session = AgentSession(
         stt=deepgram.STT(
             model="nova-3",
@@ -185,6 +240,45 @@ async def entrypoint(ctx: JobContext) -> None:
             ),
         ),
     )
+
+    def _on_user_input_transcribed(event) -> None:
+        recorder.log(
+            "user_input_transcribed",
+            transcript=event.transcript,
+            is_final=event.is_final,
+            language=getattr(event, "language", None),
+        )
+
+    def _on_user_state_changed(event) -> None:
+        recorder.log("user_state_changed", new_state=event.new_state, old_state=event.old_state)
+
+    def _on_agent_state_changed(event) -> None:
+        recorder.log("agent_state_changed", new_state=event.new_state, old_state=event.old_state)
+
+    def _on_conversation_item_added(event) -> None:
+        # item can be an AgentHandoff (no role/text_content), not just a ChatMessage
+        text = getattr(event.item, "text_content", None)
+        recorder.log(
+            "conversation_item_added",
+            item_type=getattr(event.item, "type", None),
+            role=getattr(event.item, "role", None),
+            text_content=text[:200] if text else None,
+        )
+
+    def _on_metrics_collected(event) -> None:
+        recorder.log(
+            "metrics_collected",
+            metrics_type=type(event.metrics).__name__,
+            data=event.metrics.model_dump()
+            if hasattr(event.metrics, "model_dump")
+            else str(event.metrics),
+        )
+
+    session.on("user_input_transcribed", _on_user_input_transcribed)
+    session.on("user_state_changed", _on_user_state_changed)
+    session.on("agent_state_changed", _on_agent_state_changed)
+    session.on("conversation_item_added", _on_conversation_item_added)
+    session.on("metrics_collected", _on_metrics_collected)
 
     face_id = os.getenv("TAVUS_FACE_ID")
     pal_id = os.getenv("TAVUS_PAL_ID")
