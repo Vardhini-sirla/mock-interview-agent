@@ -155,6 +155,69 @@ def turn_summary(events: list[dict]) -> dict:
     }
 
 
+# Seconds-valued latency fields per metrics class (livekit-agents 1.6.9).
+# An allowlist, not "every numeric field": data also holds unix timestamps,
+# token/character counts and tokens_per_second, which must not become "ms".
+LATENCY_FIELDS: dict[str, tuple[str, ...]] = {
+    "STTMetrics": ("duration", "acquire_time"),
+    "LLMMetrics": ("ttft", "duration"),
+    "TTSMetrics": ("ttfb", "duration", "acquire_time"),
+    "EOUMetrics": ("end_of_utterance_delay", "transcription_delay", "on_user_turn_completed_delay"),
+    "VADMetrics": ("inference_duration_total",),
+    "AvatarMetrics": ("playback_latency",),
+    "EOTInferenceMetrics": ("total_duration", "detection_delay", "prediction_duration"),
+    "InterruptionMetrics": ("total_duration", "detection_delay", "prediction_duration"),
+    "RealtimeModelMetrics": ("ttft", "duration"),
+}
+
+
+def _stats_ms(values_ms: list[float]) -> dict:
+    # inclusive: the default "exclusive" method extrapolates past max on small n
+    p95 = (
+        statistics.quantiles(values_ms, n=20, method="inclusive")[-1]
+        if len(values_ms) >= 2
+        else max(values_ms)
+    )
+    return {
+        "n": len(values_ms),
+        "median": statistics.median(values_ms),
+        "p95": p95,
+        "max": max(values_ms),
+    }
+
+
+def latency_summary(events: list[dict]) -> dict:
+    """Median / p95 / max (ms) of each stage's latency fields.
+
+    Values <= 0 are dropped: in 1.6.9 they mean "not measured" (STT duration
+    is 0.0 when streaming, EOU delays are 0.0 when end of speech was not
+    detected, realtime ttft is -1 when no audio token was sent).
+    """
+    samples: dict[str, dict[str, list[float]]] = {}
+    counts: dict[str, int] = {}
+    for ev in events:
+        if ev.get("event") != "metrics_collected":
+            continue
+        mtype = ev.get("metrics_type") or "unknown"
+        counts[mtype] = counts.get(mtype, 0) + 1
+        data = ev.get("data")
+        if not isinstance(data, dict):
+            continue
+        for name in LATENCY_FIELDS.get(mtype, ()):
+            value = data.get(name)
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+                continue
+            samples.setdefault(mtype, {}).setdefault(name, []).append(value * 1000)
+
+    summary: dict[str, dict] = {}
+    for mtype, count in counts.items():
+        stage: dict = {"count": count}
+        for name, values in samples.get(mtype, {}).items():
+            stage[name] = _stats_ms(values)
+        summary[mtype] = stage
+    return summary
+
+
 def _fmt(value: float | None, digits: int, unit: str) -> str:
     return "n/a" if value is None else f"{value:.{digits}f} {unit}"
 
@@ -203,6 +266,23 @@ def pretty_print(session_path: Path, summary: dict) -> None:
     print(f"count:                   {fi['count']}")
     print(f"resumed:                 {fi['resumed_count']}")
     print(f"resume rate:             {_fmt(fi['resume_rate_pct'], 1, '%')}")
+    print()
+    print("== Pipeline Latencies ==")
+    stages = summary["latencies_by_stage"]
+    if not stages:
+        print("no metrics_collected events")
+    for mtype, stage in stages.items():
+        if stage["count"] == 0:
+            continue
+        print(f"-- {mtype} ({stage['count']} samples) --")
+        for name, st in stage.items():
+            if name == "count":
+                continue
+            print(
+                f"{name:<30} median: {_fmt(st['median'], 1, 'ms')}   "
+                f"p95: {_fmt(st['p95'], 1, 'ms')}   max: {_fmt(st['max'], 1, 'ms')}   "
+                f"(n={st['n']})"
+            )
 
 
 def main() -> None:
@@ -226,6 +306,7 @@ def main() -> None:
         "false_interruptions": false_interruption_summary(events),
         "native_overlap_events": sum(1 for ev in events if ev.get("event") == "overlapping_speech"),
     }
+    summary["latencies_by_stage"] = latency_summary(events)
 
     pretty_print(path, summary)
     if args.json:
