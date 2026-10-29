@@ -218,6 +218,70 @@ def latency_summary(events: list[dict]) -> dict:
     return summary
 
 
+WORD_BINS: tuple[tuple[str, int, int | None], ...] = (
+    ("very_short_1-3_words", 1, 3),
+    ("short_4-10_words", 4, 10),
+    ("medium_11-30_words", 11, 30),
+    ("long_31-100_words", 31, 100),
+    ("very_long_100+_words", 101, None),
+)
+
+
+def _word_stats(counts: list[int]) -> dict:
+    return {
+        "n": len(counts),
+        "min": min(counts) if counts else None,
+        "max": max(counts) if counts else None,
+        "median": statistics.median(counts) if counts else None,
+        "mean": statistics.mean(counts) if counts else None,
+    }
+
+
+def user_turn_lengths(events: list[dict]) -> dict:
+    """Word counts of Deepgram finals, plus words per committed user turn.
+
+    The 1.6.9 Deepgram plugin emits a final for every Deepgram is_final
+    segment (endpointing_ms defaults to 25 ms), and LiveKit joins several
+    finals into one committed user turn. So finals per turn > 1 is normal;
+    words_per_turn is the actual turn length.
+    """
+    final_counts: list[int] = []
+    finals = 0
+    longest = ""
+    turns = 0
+    words_per_turn: list[int] = []
+    pending_words = 0
+    for ev in events:
+        kind = ev.get("event")
+        if kind == "user_input_transcribed" and ev.get("is_final") is True:
+            finals += 1
+            transcript = (ev.get("transcript") or "").strip()
+            if not transcript:
+                continue
+            words = len(transcript.split())
+            final_counts.append(words)
+            pending_words += words
+            if len(transcript) > len(longest):
+                longest = transcript
+        elif kind == "conversation_item_added" and ev.get("role") == "user":
+            turns += 1
+            words_per_turn.append(pending_words)
+            pending_words = 0
+
+    distribution = {
+        name: sum(1 for c in final_counts if c >= lo and (hi is None or c <= hi))
+        for name, lo, hi in WORD_BINS
+    }
+    return {
+        "final_transcripts": finals,
+        "conversation_turns": turns,
+        "fragmentation_ratio": finals / turns if turns else None,
+        "word_counts": {**_word_stats(final_counts), "distribution": distribution},
+        "words_per_turn": _word_stats(words_per_turn),
+        "longest_transcript": longest[:200],
+    }
+
+
 def _fmt(value: float | None, digits: int, unit: str) -> str:
     return "n/a" if value is None else f"{value:.{digits}f} {unit}"
 
@@ -283,6 +347,45 @@ def pretty_print(session_path: Path, summary: dict) -> None:
                 f"p95: {_fmt(st['p95'], 1, 'ms')}   max: {_fmt(st['max'], 1, 'ms')}   "
                 f"(n={st['n']})"
             )
+    print()
+    _print_user_turn_lengths(summary["user_turn_lengths"])
+
+
+def _print_user_turn_lengths(utl: dict) -> None:
+    print("== User Turn Lengths ==")
+    wc = utl["word_counts"]
+    if wc["n"] == 0:
+        print("no user finals in session")
+        return
+    ratio = utl["fragmentation_ratio"]
+    print(f"deepgram finals:         {utl['final_transcripts']}")
+    print(f"conversation turns:      {utl['conversation_turns']}")
+    print(f"fragmentation ratio:     {_fmt(ratio, 2, '')}  (finals per committed turn; >1 is normal)")
+    print()
+    print("word count per final:")
+    print(f"  min:                   {wc['min']} words")
+    print(f"  max:                   {wc['max']} words")
+    print(f"  median:                {_fmt(wc['median'], 1, 'words')}")
+    print(f"  mean:                  {_fmt(wc['mean'], 1, 'words')}")
+    print()
+    wpt = utl["words_per_turn"]
+    print("words per committed turn:")
+    print(f"  turns:                 {wpt['n']}")
+    print(f"  min:                   {wpt['min'] if wpt['n'] else 'n/a'} words")
+    print(f"  max:                   {wpt['max'] if wpt['n'] else 'n/a'} words")
+    print(f"  median:                {_fmt(wpt['median'], 1, 'words')}")
+    print(f"  mean:                  {_fmt(wpt['mean'], 1, 'words')}")
+    print()
+    dist = wc["distribution"]
+    print("distribution (per final):")
+    print(f"  very short (1-3):      {dist['very_short_1-3_words']}")
+    print(f"  short (4-10):          {dist['short_4-10_words']}")
+    print(f"  medium (11-30):        {dist['medium_11-30_words']}")
+    print(f"  long (31-100):         {dist['long_31-100_words']}")
+    print(f"  very long (100+):      {dist['very_long_100+_words']}")
+    print()
+    print("longest transcript (first 200 chars):")
+    print(f"  {json.dumps(utl['longest_transcript'], ensure_ascii=True)}")
 
 
 def main() -> None:
@@ -307,6 +410,7 @@ def main() -> None:
         "native_overlap_events": sum(1 for ev in events if ev.get("event") == "overlapping_speech"),
     }
     summary["latencies_by_stage"] = latency_summary(events)
+    summary["user_turn_lengths"] = user_turn_lengths(events)
 
     pretty_print(path, summary)
     if args.json:
