@@ -282,6 +282,70 @@ def user_turn_lengths(events: list[dict]) -> dict:
     }
 
 
+FAST_FOLLOW_S = 1.5
+
+
+def possible_turn_cutoffs(events: list[dict]) -> dict:
+    """Event-order patterns suggesting LiveKit closed a user turn too early.
+
+    Turn numbers are 1-based ordinals per role (user turn 3 is the third
+    user conversation item). Items with no role (agent handoffs) are ignored.
+
+    Pattern A: two user items with no assistant item between them. gap_s is
+    commit-to-commit time; words_prev / words_curr sum the non-empty finals
+    since the previous user item (or session start) for each of the two.
+
+    Pattern B: a user item that directly follows an assistant item (no other
+    user item between) within FAST_FOLLOW_S. The assistant item is added
+    when the agent's speech ends or is interrupted, so a short gap can also
+    be a deliberate barge-in.
+    """
+    pattern_a: list[dict] = []
+    pattern_b: list[dict] = []
+    user_n = 0
+    agent_n = 0
+    pending_words = 0
+    prev_user: tuple[int, float, int] | None = None  # (turn number, ts_mono, words)
+    last_item: tuple[str, int, float] | None = None  # (role, turn number, ts_mono)
+
+    for ev in events:
+        kind = ev.get("event")
+        if kind == "user_input_transcribed" and ev.get("is_final") is True:
+            pending_words += len((ev.get("transcript") or "").split())
+            continue
+        if kind != "conversation_item_added":
+            continue
+        role = ev.get("role")
+        ts = ev["ts_mono"]
+        if role == "assistant":
+            agent_n += 1
+            last_item = ("assistant", agent_n, ts)
+        elif role == "user":
+            user_n += 1
+            words = pending_words
+            pending_words = 0
+            if last_item is not None and last_item[0] == "user" and prev_user is not None:
+                pattern_a.append({
+                    "user_turn_indices": (prev_user[0], user_n),
+                    "gap_s": ts - prev_user[1],
+                    "words_prev": prev_user[2],
+                    "words_curr": words,
+                })
+            elif last_item is not None and last_item[0] == "assistant":
+                gap = ts - last_item[2]
+                if gap <= FAST_FOLLOW_S:
+                    pattern_b.append({"agent_index": last_item[1], "user_index": user_n, "gap_s": gap})
+            prev_user = (user_n, ts, words)
+            last_item = ("user", user_n, ts)
+
+    return {
+        "pattern_a_back_to_back": pattern_a,
+        "pattern_b_fast_follow": pattern_b,
+        "pattern_a_count": len(pattern_a),
+        "pattern_b_count": len(pattern_b),
+    }
+
+
 def _fmt(value: float | None, digits: int, unit: str) -> str:
     return "n/a" if value is None else f"{value:.{digits}f} {unit}"
 
@@ -349,6 +413,8 @@ def pretty_print(session_path: Path, summary: dict) -> None:
             )
     print()
     _print_user_turn_lengths(summary["user_turn_lengths"])
+    print()
+    _print_possible_cutoffs(summary["possible_cutoffs"])
 
 
 def _print_user_turn_lengths(utl: dict) -> None:
@@ -388,6 +454,31 @@ def _print_user_turn_lengths(utl: dict) -> None:
     print(f"  {json.dumps(utl['longest_transcript'], ensure_ascii=True)}")
 
 
+def _print_possible_cutoffs(pc: dict) -> None:
+    print("== Possible Turn Cut-offs ==")
+    if pc["pattern_a_count"] == 0 and pc["pattern_b_count"] == 0:
+        print("no patterns detected")
+        return
+    print()
+    print("Pattern A (back-to-back user turns, no agent reply between):")
+    print(f"  count: {pc['pattern_a_count']}")
+    for p in pc["pattern_a_back_to_back"]:
+        a, b = p["user_turn_indices"]
+        print(
+            f"  - between user turn {a} and {b}: gap {p['gap_s']:.2f}s "
+            f"({p['words_prev']} words -> {p['words_curr']} words)"
+        )
+    print()
+    print(f"Pattern B (user turn within {FAST_FOLLOW_S}s of previous agent reply):")
+    print(f"  count: {pc['pattern_b_count']}")
+    for p in pc["pattern_b_fast_follow"]:
+        print(f"  - after agent turn {p['agent_index']} -> user turn {p['user_index']}: gap {p['gap_s']:.2f}s")
+    print()
+    print("Interpretation:")
+    print("  Pattern A is the clearer T-06 cut-off signal.")
+    print("  Pattern B is weaker; could also be an intentional interrupt.")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Analyze a session JSONL log for T-04 overlap metrics.")
     parser.add_argument("jsonl", type=Path, help="path to logs/session-*.jsonl")
@@ -411,6 +502,7 @@ def main() -> None:
     }
     summary["latencies_by_stage"] = latency_summary(events)
     summary["user_turn_lengths"] = user_turn_lengths(events)
+    summary["possible_cutoffs"] = possible_turn_cutoffs(events)
 
     pretty_print(path, summary)
     if args.json:
