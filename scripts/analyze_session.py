@@ -1,0 +1,237 @@
+#!/usr/bin/env python3
+"""Analyze one logs/session-*.jsonl file written by agent.py's SessionRecorder.
+
+Prints T-04 (overlapping speech) metrics: turn counts, reconstructed overlaps,
+interrupt-to-silence latency and false-interruption resume rate. Designed to
+be extended for T-05 / T-06.
+
+Overlap reconstruction methodology
+----------------------------------
+The agent runs with InterruptionOptions(mode="vad"). In livekit-agents 1.6.9
+the session's `overlapping_speech` event is only emitted by the adaptive
+interruption detector, which mode="vad" disables, so that event will not be
+in the log. Overlaps are therefore rebuilt from state transitions:
+
+  * `user_state_changed` / `agent_state_changed` drive two booleans,
+    user_speaking and agent_speaking (new_state == "speaking" -> True,
+    anything else -> False).
+  * An overlap starts at the ts_mono of the event that makes both True.
+  * It ends at the first event that makes either False. If the agent stopped
+    first the resolution is "agent_yielded", if the user stopped first it is
+    "user_stopped". An overlap still open at the end of the log is
+    "unresolved" and ends at the last event's ts_mono.
+
+Caveats:
+  * Agent state flips to non-"speaking" when the framework stops playout, not
+    when audio stops at the listener. With the Tavus avatar in the path the
+    audible silence comes later; these latencies are a lower bound.
+  * user_state "speaking" comes from local Silero VAD onset, so it is itself
+    delayed by the VAD's activation window.
+  * If any `overlapping_speech` events are present (adaptive mode), they are
+    counted and reported separately but not used for reconstruction.
+"""
+
+import argparse
+import json
+import statistics
+import sys
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+
+
+@dataclass
+class OverlapEvent:
+    started_mono: float
+    ended_mono: float
+    resolution: str  # "agent_yielded" | "user_stopped" | "unresolved"
+    # "user" when the user cut in on the agent (a barge-in), "agent" when the
+    # agent started talking over the user. Only "user" overlaps feed latency.
+    started_by: str = "user"
+    duration_s: float = field(init=False)
+
+    def __post_init__(self) -> None:
+        self.duration_s = self.ended_mono - self.started_mono
+
+
+def load_jsonl(path: Path) -> list[dict]:
+    events: list[dict] = []
+    with path.open("r", encoding="utf-8") as f:
+        for lineno, line in enumerate(f, start=1):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                events.append(json.loads(line))
+            except json.JSONDecodeError as e:
+                raise ValueError(
+                    f"{path}:{lineno}: could not parse JSON ({e.msg} at col {e.colno}): "
+                    f"{line[:120]!r}"
+                ) from e
+    return events
+
+
+def reconstruct_overlaps(events: list[dict]) -> list[OverlapEvent]:
+    overlaps: list[OverlapEvent] = []
+    user_speaking = False
+    agent_speaking = False
+    open_start: float | None = None
+    open_started_by = "user"
+
+    for ev in events:
+        kind = ev.get("event")
+        if kind not in ("user_state_changed", "agent_state_changed"):
+            continue
+        ts = ev["ts_mono"]
+        speaking = ev.get("new_state") == "speaking"
+
+        if kind == "user_state_changed":
+            user_speaking = speaking
+        else:
+            agent_speaking = speaking
+
+        if open_start is None and user_speaking and agent_speaking:
+            open_start = ts
+            open_started_by = "user" if kind == "user_state_changed" else "agent"
+        elif open_start is not None and not (user_speaking and agent_speaking):
+            resolution = "agent_yielded" if not agent_speaking else "user_stopped"
+            overlaps.append(OverlapEvent(open_start, ts, resolution, open_started_by))
+            open_start = None
+
+    if open_start is not None and events:
+        overlaps.append(
+            OverlapEvent(open_start, events[-1]["ts_mono"], "unresolved", open_started_by)
+        )
+    return overlaps
+
+
+def interrupt_to_silence_latencies(
+    events: list[dict], overlaps: list[OverlapEvent]
+) -> list[float]:
+    """Latency (ms) from user barge-in to the agent leaving "speaking".
+
+    Only user-initiated overlaps resolved as "agent_yielded" count. By
+    construction this equals that overlap's duration; it is computed from the
+    raw stream so the definition stays independent if reconstruction changes.
+    """
+    agent_stops = [
+        ev["ts_mono"]
+        for ev in events
+        if ev.get("event") == "agent_state_changed" and ev.get("new_state") != "speaking"
+    ]
+    latencies: list[float] = []
+    for ov in overlaps:
+        if ov.resolution != "agent_yielded" or ov.started_by != "user":
+            continue
+        stop = next((ts for ts in agent_stops if ts > ov.started_mono), None)
+        if stop is not None:
+            latencies.append((stop - ov.started_mono) * 1000)
+    return latencies
+
+
+def false_interruption_summary(events: list[dict]) -> dict:
+    fi = [ev for ev in events if ev.get("event") == "agent_false_interruption"]
+    count = len(fi)
+    resumed = sum(1 for ev in fi if ev.get("resumed") is True)
+    return {
+        "count": count,
+        "resumed_count": resumed,
+        "resume_rate_pct": (resumed / count * 100) if count else None,
+    }
+
+
+def turn_summary(events: list[dict]) -> dict:
+    roles = {"user": 0, "assistant": 0, "unknown": 0}
+    for ev in events:
+        if ev.get("event") != "conversation_item_added":
+            continue
+        role = ev.get("role")
+        roles[role if role in ("user", "assistant") else "unknown"] += 1
+    duration = events[-1]["ts_mono"] - events[0]["ts_mono"] if events else 0.0
+    return {
+        "user_turns": roles["user"],
+        "assistant_turns": roles["assistant"],
+        "other_items": roles["unknown"],
+        "duration_s": duration,
+    }
+
+
+def _fmt(value: float | None, digits: int, unit: str) -> str:
+    return "n/a" if value is None else f"{value:.{digits}f} {unit}"
+
+
+def pretty_print(session_path: Path, summary: dict) -> None:
+    turns = summary["turns"]
+    overlaps = summary["overlaps"]
+    latencies = summary["latencies_ms"]
+    fi = summary["false_interruptions"]
+
+    durations = [o["duration_s"] for o in overlaps]
+    by_res = {r: sum(1 for o in overlaps if o["resolution"] == r)
+              for r in ("agent_yielded", "user_stopped", "unresolved")}
+    by_start = {s: sum(1 for o in overlaps if o["started_by"] == s) for s in ("user", "agent")}
+
+    print("== Session ==")
+    print(f"file:                    {session_path}")
+    print(f"events:                  {summary['event_count']}")
+    print(f"duration:                {_fmt(turns['duration_s'], 2, 's')}")
+    print()
+    print("== Turns ==")
+    print(f"user turns:              {turns['user_turns']}")
+    print(f"assistant turns:         {turns['assistant_turns']}")
+    print(f"other items:             {turns['other_items']}")
+    print()
+    print("== Overlaps (reconstructed from state changes) ==")
+    print(f"count:                   {len(overlaps)}")
+    print(f"started by user:         {by_start['user']}")
+    print(f"started by agent:        {by_start['agent']}")
+    print(f"agent yielded:           {by_res['agent_yielded']}")
+    print(f"user stopped:            {by_res['user_stopped']}")
+    print(f"unresolved:              {by_res['unresolved']}")
+    print(f"mean duration:           {_fmt(statistics.mean(durations) if durations else None, 2, 's')}")
+    print(f"median duration:         {_fmt(statistics.median(durations) if durations else None, 2, 's')}")
+    print(f"longest:                 {_fmt(max(durations) if durations else None, 2, 's')}")
+    print(f"overlapping_speech evts: {summary['native_overlap_events']} (adaptive mode only)")
+    print()
+    print("== Latencies (user barge-in -> agent leaves speaking) ==")
+    print(f"samples:                 {len(latencies)}")
+    print(f"mean:                    {_fmt(statistics.mean(latencies) if latencies else None, 1, 'ms')}")
+    print(f"median:                  {_fmt(statistics.median(latencies) if latencies else None, 1, 'ms')}")
+    print(f"min:                     {_fmt(min(latencies) if latencies else None, 1, 'ms')}")
+    print(f"max:                     {_fmt(max(latencies) if latencies else None, 1, 'ms')}")
+    print()
+    print("== False Interruptions ==")
+    print(f"count:                   {fi['count']}")
+    print(f"resumed:                 {fi['resumed_count']}")
+    print(f"resume rate:             {_fmt(fi['resume_rate_pct'], 1, '%')}")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Analyze a session JSONL log for T-04 overlap metrics.")
+    parser.add_argument("jsonl", type=Path, help="path to logs/session-*.jsonl")
+    parser.add_argument("--json", action="store_true", help="also print the summary dict as JSON on stderr")
+    args = parser.parse_args()
+
+    path: Path = args.jsonl
+    if not path.is_file():
+        print(f"error: file not found: {path}", file=sys.stderr)
+        sys.exit(1)
+
+    events = load_jsonl(path)
+    overlaps = reconstruct_overlaps(events)
+    summary = {
+        "event_count": len(events),
+        "turns": turn_summary(events),
+        "overlaps": [asdict(o) for o in overlaps],
+        "latencies_ms": interrupt_to_silence_latencies(events, overlaps),
+        "false_interruptions": false_interruption_summary(events),
+        "native_overlap_events": sum(1 for ev in events if ev.get("event") == "overlapping_speech"),
+    }
+
+    pretty_print(path, summary)
+    if args.json:
+        print(json.dumps(summary, indent=2), file=sys.stderr)
+    sys.exit(0)
+
+
+if __name__ == "__main__":
+    main()
