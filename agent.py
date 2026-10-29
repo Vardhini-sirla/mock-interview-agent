@@ -274,11 +274,36 @@ async def entrypoint(ctx: JobContext) -> None:
             else str(event.metrics),
         )
 
+    def _on_overlapping_speech(event) -> None:
+        # Fires when the overlap between user and agent speech ends. In 1.6.9 it
+        # is only emitted by the adaptive interruption detector, so with
+        # mode="vad" this handler stays silent. speech_input/probabilities are
+        # numpy arrays and are deliberately skipped.
+        recorder.log(
+            "overlapping_speech",
+            **{k: getattr(event, k, None) for k in (
+                "is_interruption", "agent_ended", "overlap_started_at",
+                "detected_at", "created_at", "detection_delay",
+                "total_duration", "prediction_duration", "probability",
+                "num_requests",
+            )},
+        )
+
+    def _on_agent_false_interruption(event) -> None:
+        # Fires when a detected interruption was a false alarm; agent may resume.
+        recorder.log(
+            "agent_false_interruption",
+            resumed=getattr(event, "resumed", None),
+            created_at=getattr(event, "created_at", None),
+        )
+
     session.on("user_input_transcribed", _on_user_input_transcribed)
     session.on("user_state_changed", _on_user_state_changed)
     session.on("agent_state_changed", _on_agent_state_changed)
     session.on("conversation_item_added", _on_conversation_item_added)
     session.on("metrics_collected", _on_metrics_collected)
+    session.on("overlapping_speech", _on_overlapping_speech)
+    session.on("agent_false_interruption", _on_agent_false_interruption)
 
     face_id = os.getenv("TAVUS_FACE_ID")
     pal_id = os.getenv("TAVUS_PAL_ID")
