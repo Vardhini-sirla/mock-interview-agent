@@ -4,3 +4,4 @@ __pycache__/
 *.pyc
 _verify.py
 *.log
+logs/

@@ -1,0 +1,17 @@
+# secrets — never in the image
+.env
+.env.*
+*.env
+# local environments / caches
+venv/
+.venv/
+__pycache__/
+*.pyc
+# repo + local-only files
+.git/
+.gitignore
+logs/
+*.log
+_verify.py
+docs/
+scripts/

@@ -7,3 +7,7 @@ livekit-plugins-deepgram==1.6.9
 livekit-plugins-cartesia==1.6.9
 livekit-plugins-silero==1.6.9
 livekit-plugins-tavus==1.6.9
+openai==2.54.0
+livekit-protocol==1.1.22
+livekit-blingfire==1.1.0
+livekit-local-inference==0.2.6
